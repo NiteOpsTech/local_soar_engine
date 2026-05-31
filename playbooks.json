@@ -1,0 +1,40 @@
+{
+  "playbooks": {
+    "REVERSE_SHELL_CONTAINMENT": {
+      "incident_type": "Critical Command and Control Callout",
+      "trigger_condition": {
+        "targeted_port": 4444
+      },
+      "remediation_actions": [
+        {
+          "step": 1,
+          "action": "NETWORK_ISOLATION",
+          "target": "source_ip",
+          "command_template": "sudo iptables -A OUTPUT -d {target_value} -j DROP"
+        },
+        {
+          "step": 2,
+          "action": "CONTAINER_SUSPEND",
+          "target": "local_ai_engine",
+          "command_template": "docker pause {target_value}"
+        }
+      ],
+      "requires_ai_analysis": true
+    },
+    "LATERAL_MOVEMENT_MITIGATION": {
+      "incident_type": "High-Priority Internal SSH Pivot Attempt",
+      "trigger_condition": {
+        "targeted_port": 22
+      },
+      "remediation_actions": [
+        {
+          "step": 1,
+          "action": "HOST_BLOCK",
+          "target": "source_ip",
+          "command_template": "sudo iptables -A INPUT -s {target_value} -j DROP"
+        }
+      ],
+      "requires_ai_analysis": false
+    }
+  }
+}
