@@ -1,95 +1,150 @@
+import argparse
 import json
-import os
 import sys
+from pathlib import Path
 
-def load_incident_playbooks(playbook_path="playbooks.json"):
-    """Loads the structured remediation rules matrix."""
-    if not os.path.exists(playbook_path):
-        print(f"❌ Critical Failure: Playbook definitions missing at {playbook_path}")
-        sys.exit(1)
-    with open(playbook_path, 'r') as file:
-        return json.load(file).get("playbooks", {})
 
-def execute_remediation(step_details, incident_payload):
-    """Dynamically parses and executes automated defensive containment commands."""
-    action_type = step_details["action"]
+DEFAULT_PLAYBOOK_PATH = Path(__file__).with_name("playbooks.json")
+
+
+class PlaybookError(ValueError):
+    """Raised when playbook or incident data is not usable."""
+
+
+def load_incident_playbooks(playbook_path=DEFAULT_PLAYBOOK_PATH) -> dict:
+    """Load the structured remediation rules matrix."""
+    path = Path(playbook_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Playbook definitions missing at {path}")
+
+    with path.open("r", encoding="utf-8") as file:
+        data = json.load(file)
+
+    playbooks = data.get("playbooks")
+    if not isinstance(playbooks, dict):
+        raise PlaybookError("playbooks.json must contain a top-level 'playbooks' object")
+
+    return playbooks
+
+
+def match_playbook(incident_payload: dict, playbook_matrix: dict) -> tuple[str | None, dict | None]:
+    """Find a playbook by the incident targeted port."""
+    indicators = incident_payload.get("indicators", {})
+    targeted_port = indicators.get("targeted_port")
+
+    for key, playbook in playbook_matrix.items():
+        trigger = playbook.get("trigger_condition", {})
+        if trigger.get("targeted_port") == targeted_port:
+            return key, playbook
+
+    return None, None
+
+
+def render_action(step_details: dict, incident_payload: dict) -> dict:
+    """Render a dry-run remediation action from a playbook step."""
+    indicators = incident_payload.get("indicators", {})
     target_key = step_details["target"]
+    target_value = indicators.get(target_key, target_key)
     template = step_details["command_template"]
 
-    # Extract target indicator value dynamically from incident payload
-    if target_key in incident_payload["indicators"]:
-        target_value = incident_payload["indicators"][target_key]
-    else:
-        target_value = step_details["target"] # Fallback to hardcoded string targets
+    return {
+        "step": step_details["step"],
+        "action": step_details["action"],
+        "target": target_key,
+        "target_value": target_value,
+        "dry_run_command": template.format(target_value=target_value),
+    }
 
-    # Render out the live system execution command string
-    rendered_command = template.format(target_value=target_value)
-    
-    print(f"       ⚡ [ACTION EXECUTED]: Type: {action_type} | Directive: '{rendered_command}'")
-    return rendered_command
 
-def process_incoming_incident(incident_payload, playbook_matrix):
-    """Orchestrates triage, optional AI vetting, and mitigation steps for alerts."""
-    targeted_port = incident_payload["indicators"]["targeted_port"]
-    matched_playbook_key = None
+def process_incoming_incident(incident_payload: dict, playbook_matrix: dict, output_stream=None) -> dict:
+    """Triages an alert and returns a dry-run SOAR decision record."""
+    output_stream = output_stream or sys.stdout
+    incident_id = incident_payload.get("incident_id", "UNKNOWN")
+    severity = incident_payload.get("severity_level", "UNKNOWN")
 
-    print(f"\n🚨 [INGESTION]: Evaluating Incident {incident_payload['incident_id']} - Severity: {incident_payload['severity_level']}")
+    print(f"\n[INGESTION]: Evaluating incident {incident_id} - Severity: {severity}", file=output_stream)
 
-    # 1. Triage: Scan playbooks to match the network trigger conditions
-    for key, playbook in playbook_matrix.items():
-        if playbook["trigger_condition"]["targeted_port"] == targeted_port:
-            matched_playbook_key = key
-            break
+    matched_key, playbook = match_playbook(incident_payload, playbook_matrix)
+    if not matched_key or not playbook:
+        print("[TRIAGE]: No automated playbook mapped to this anomaly.", file=output_stream)
+        return {
+            "incident_id": incident_id,
+            "matched": False,
+            "playbook": None,
+            "requires_ai_analysis": False,
+            "actions": [],
+        }
 
-    if not matched_playbook_key:
-        print("    ℹ️ [TRIAGE]: Incident evaluated. No automated playbook mapped to this anomaly.")
-        return
+    print(f"[MATCH]: Dry-run playbook selected: {matched_key} ({playbook['incident_type']})", file=output_stream)
 
-    playbook = playbook_matrix[matched_playbook_key]
-    print(f"    🎯 [MATCH]: Armed Playbook -> {matched_playbook_key} ({playbook['incident_type']})")
+    requires_ai = bool(playbook.get("requires_ai_analysis", False))
+    if requires_ai:
+        print("[AI INTERFACE]: AI verification requested; route sanitized summary to local bridge.", file=output_stream)
 
-    # 2. Context Vetting: Interface with local AI Engine if flagged
-    if playbook["requires_ai_analysis"]:
-        print("    🤖 [AI INTERFACE]: Playbook mandates AI verification. Routing payload to Ollama endpoint...")
-        # Simulating local AI processing link established in Level 2/3
-        print(f"       -> [Ollama Response Summary]: Vector confirms active malicious egress beaconing.")
+    actions = [render_action(step, incident_payload) for step in playbook.get("remediation_actions", [])]
+    print("[MITIGATION]: Dry-run containment actions proposed:", file=output_stream)
+    for action in actions:
+        print(
+            f"  - step {action['step']}: {action['action']} -> {action['dry_run_command']}",
+            file=output_stream,
+        )
 
-    # 3. Execution: Run remediation steps sequentially
-    print("    🛠️ [MITIGATION]: Initiating automated containment playbook actions...")
-    for action_step in playbook["remediation_actions"]:
-        execute_remediation(action_step, incident_payload)
-    print(f"    ✅ [STATUS]: Threat isolated. Incident {incident_payload['incident_id']} successfully contained.")
+    print(f"[STATUS]: Dry-run completed for incident {incident_id}. No commands executed.", file=output_stream)
+    return {
+        "incident_id": incident_id,
+        "matched": True,
+        "playbook": matched_key,
+        "requires_ai_analysis": requires_ai,
+        "actions": actions,
+    }
 
-if __name__ == "__main__":
-    # Load our enterprise playbook matrix rules
-    playbook_rules = load_incident_playbooks()
 
-    # Mocking incoming alerts passed downward from your Level 7 Log ETL Pipeline output stream
-    simulated_alerts = [
+def sample_incidents() -> list[dict]:
+    """Return synthetic alerts that mimic upstream NanoMesh detections."""
+    return [
         {
             "incident_id": "INC-2026-004",
-            "timestamp": "May 30 20:38:00",
+            "timestamp": "2026-05-30T20:38:00Z",
             "alert_action": "ALERT_DROP",
-            "severity_level": "CRITICAL (Potential Reverse Shell Callout)",
+            "severity_level": "CRITICAL",
             "indicators": {
                 "source_ip": "10.10.30.51",
                 "destination_ip": "185.220.101.5",
-                "targeted_port": 4444
-            }
+                "targeted_port": 4444,
+            },
         },
         {
             "incident_id": "INC-2026-005",
-            "timestamp": "May 30 20:38:05",
+            "timestamp": "2026-05-30T20:38:05Z",
             "alert_action": "ALERT_DROP",
-            "severity_level": "HIGH (Lateral Movement SSH Attempt)",
+            "severity_level": "HIGH",
             "indicators": {
                 "source_ip": "10.10.10.15",
                 "destination_ip": "10.10.20.5",
-                "targeted_port": 22
-            }
-        }
+                "targeted_port": 22,
+            },
+        },
     ]
 
-    # Run execution loop over the pipeline alerts
-    for alert in simulated_alerts:
-        process_incoming_incident(alert, playbook_rules)
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Run the NanoMesh SOAR engine in dry-run mode.")
+    parser.add_argument("--playbooks", default=str(DEFAULT_PLAYBOOK_PATH), help="Path to playbooks.json.")
+    parser.add_argument("--json", action="store_true", help="Print final decision records as JSON.")
+    args = parser.parse_args()
+
+    try:
+        playbook_rules = load_incident_playbooks(args.playbooks)
+        results = [process_incoming_incident(alert, playbook_rules) for alert in sample_incidents()]
+    except (FileNotFoundError, json.JSONDecodeError, PlaybookError, KeyError) as exc:
+        print(f"[ERROR]: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(results, indent=2))
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
